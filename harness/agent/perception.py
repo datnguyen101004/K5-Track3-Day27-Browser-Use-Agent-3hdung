@@ -10,6 +10,19 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 INVISIBLE_OPACITY = 0.05
 
 
+def _selectable_options(page: Any, item: dict[str, Any]) -> list[str]:
+    """Loại nhãn không thể chọn theo HTML, không dựa vào thứ tự hay ngôn ngữ."""
+    labels = item["options"]
+    if not labels or item["tag"] != "select" or not hasattr(page, "get_by_role"):
+        return labels
+    control = page.get_by_role(item["role"], name=item["accessible_name"], exact=True)
+    if control.count() != 1:
+        return labels
+    unavailable = control.locator('option[value=""], option:disabled, option[hidden]').all_text_contents()
+    excluded = {" ".join(label.split()) for label in unavailable}
+    return [label for label in labels if label and label not in excluded]
+
+
 def observe_page(page: Any, seq: int) -> Snapshot:
     """Chỉ cấp ref của lần quan sát đã ổn định, giữ nguyên định danh do runtime tạo."""
     snap_id = f"s{seq}"
@@ -29,6 +42,10 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     for it in raw["items"]:
         if float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY:
             continue
+        autocomplete = it["autocomplete"]
+        if "one-time-code" in autocomplete.casefold().split():
+            # Router và vòng lặp nhận cùng tín hiệu kể cả khi ô có thêm section hoặc webauthn.
+            autocomplete = "one-time-code"
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
@@ -38,10 +55,10 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "tag": it["tag"],
             "input_type": it["input_type"],
             "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
+            "autocomplete": autocomplete,
             "aria_invalid": it["aria_invalid"],
             "described_by": it["described_by"],
-            "options": it["options"],
+            "options": _selectable_options(page, it),
             "checked": it["checked"],
             "href": it["href"],
             "src": it["src"],
