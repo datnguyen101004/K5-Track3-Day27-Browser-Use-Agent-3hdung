@@ -66,6 +66,19 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
     }
 
 
+def lock_latch(buttons: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Tìm nút chốt trong cùng vùng với các bánh số, bỏ qua nút đóng và nút xoay."""
+    wheel = re.compile(r"^bánh số\s+\d+\b", re.I)
+    regions = {r.get("region", "") for r in buttons if wheel.match(r.get("name", ""))}
+    if len(regions) != 1:
+        return None
+    candidates = [
+        r for r in buttons if r.get("region", "") in regions and not wheel.match(r.get("name", ""))
+        and not re.match(r"^(?:cất lại|đóng|hủy|thoát|đặt lại)\b", r.get("name", ""), re.I)
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def stamp_suffix(memory: Mapping[str, Any], slot: str) -> str | None:
     """Chỉ dùng tem gắn với đúng vị trí thị giác chọn, còn ở mức giả thuyết."""
     guesses = memory.get("unverified_hypotheses") or []
@@ -76,8 +89,12 @@ def stamp_suffix(memory: Mapping[str, Any], slot: str) -> str | None:
             continue
         stamp = str(entry.get("value") or "").strip().casefold()
         suffix = re.fullmatch(r"[a-z]+-([0-9]{2})", stamp)
-        evidence = str((entry.get("evidence") or {}).get("exact_text") or "").strip().casefold()
-        if suffix and re.search(rf"\bvị trí\s+{re.escape(slot)}\s+{re.escape(stamp)}$", evidence):
+        evidence = entry.get("evidence") or {}
+        text = str(evidence.get("exact_text") or "").casefold()
+        slots = set(re.findall(r"\bvị trí\s*[:#-]?\s*(\d+)\b", text))
+        if evidence.get("slot"):
+            slots.add(str(evidence["slot"]))
+        if suffix and slots == {slot} and re.search(rf"(?<![\w-]){re.escape(stamp)}(?![\w-])", text):
             suffixes.add(suffix[1])
     return next(iter(suffixes)) if len(suffixes) == 1 else None
 
