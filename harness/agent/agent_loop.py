@@ -18,6 +18,9 @@ from typing import Any, Callable, Mapping
 from harness.runtime.types import Snapshot, StepContext
 
 MAX_CALLS = 3
+_EDITABLE_ROLES = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
+_WHEEL_RE = re.compile(r"bánh số", re.I)  # runtime xoay bánh theo đúng nhãn này
+_UNLOCK_RE = re.compile(r"mở chốt|mở khóa|mở khoá", re.I)
 _REF_TYPES = ("click_ref", "fill_ref", "select_ref", "check_ref")
 _ALLOWED_TYPES = frozenset({
     "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
@@ -122,8 +125,15 @@ def validate_action(
                     errs.append("Chưa có kết quả nhận diện kệ. Đọc tờ dặn rồi dùng visual_triage_shelf.")
                 elif slot and slot.group(1) != vision_slot:
                     errs.append(f"Chỉ được chọn vị trí {vision_slot} theo kết quả nhận diện kệ.")
+            role = str(item.get("role") or "")
             if item.get("autocomplete") == "one-time-code" and atype == "fill_ref":
                 errs.append("không được tự nhập mã xác thực một lần — dùng request_handoff")
+            elif atype == "fill_ref" and role not in _EDITABLE_ROLES:
+                errs.append(f"ref {item.get('ref')} là {role!r}, không phải ô nhập — fill_ref chỉ dùng cho textbox")
+            if atype == "click_ref" and _WHEEL_RE.search(str(item.get("name") or "")):
+                errs.append("không bấm từng bánh số — trả {\"type\":\"set_lock_wheels\",\"code\":\"<3 chữ số>\"} khi đã đủ mã")
+            if atype == "select_ref" and role != "combobox":
+                errs.append(f"ref {item.get('ref')} là {role!r}, select_ref chỉ dùng cho combobox")
             if atype in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
                 errs.append(f"{atype} thiếu \"value\"")
             # Runtime cũng chuyển fill_ref trên combobox thành select_ref.
@@ -143,10 +153,57 @@ def validate_action(
         code = "".join(ch for ch in str(action.get("code") or "") if ch.isdigit())
         if len(code) != 3:
             errs.append("set_lock_wheels cần \"code\" gồm đúng 3 chữ số")
+        if not any(r.get("role") == "button" and _WHEEL_RE.search(str(r.get("name") or "")) for r in refs.values()):
+            errs.append("ổ khóa chưa mở trên trang (không thấy nút bánh số) — hãy bấm mở hộp khóa trước rồi mới set_lock_wheels")
+    elif atype in ("request_handoff", "handoff"):
+        errs.append("request_handoff chỉ dùng khi trang có ô autocomplete=\"one-time-code\" — hiện không có; "
+                    "nếu thiếu dữ kiện thì tự đi tìm trên trang (mở đồ vật/cận cảnh khác)")
     elif atype == "navigate":
         if not str(action.get("url") or "").strip():
             errs.append("navigate thiếu url")
     return errs
+
+
+def _unlock_after_wheels(snapshot: Snapshot, user_text: str) -> dict[str, Any] | None:
+    """Hành động gần nhất là xoay bánh số (do hàng đợi set_lock_wheels của runtime) -> bấm nút mở chốt cùng vùng."""
+    done = [ln for ln in user_text.splitlines() if "ĐÃ CHẠY" in ln or "THỰC THI LỖI" in ln or "BỊ CỔNG" in ln]
+    if not done or "ĐÃ CHẠY" not in done[-1] or not _WHEEL_RE.search(done[-1]):
+        return None
+    refs = list(_visible_refs(snapshot).values())
+    wheel = next((r for r in refs if r.get("role") == "button" and _WHEEL_RE.search(str(r.get("name") or ""))), None)
+    if wheel is None:
+        return None
+    region = str(wheel.get("region") or "")
+    btn = next(
+        (r for r in refs if r.get("role") == "button" and str(r.get("region") or "") == region
+         and _UNLOCK_RE.search(str(r.get("name") or ""))),
+        None,
+    )
+    if btn is None:
+        return None
+    return {
+        "type": "click_ref", "ref": str(btn["ref"]), "name": str(btn.get("name") or ""), "role": "button",
+        "region": region, "reason": "bánh số đã xoay xong theo set_lock_wheels → mở chốt",
+    }
+
+
+def _loop_warning(action: Mapping[str, Any], snapshot: Snapshot, user_text: str) -> str:
+    """Phát hiện vòng lặp mở lại cùng một đồ vật nền phòng (đếm trong lịch sử `ĐÃ CHẠY` của `<room_context>`)."""
+    if action.get("type") != "click_ref":
+        return ""
+    item = _visible_refs(snapshot).get(str(action.get("ref") or ""))
+    if item is None or str(item.get("region") or "") != "Căn phòng":
+        return ""
+    name = str(item.get("name") or "")
+    tag = f"«{name}»"
+    n = sum(1 for line in user_text.splitlines() if "ĐÃ CHẠY" in line and tag in line)
+    if n < 2:
+        return ""
+    return (
+        f"bạn đã mở «{name}» {n} lần trong phòng này; chữ của nó đã lưu ở mục 'Các cận cảnh đã mở' trong "
+        "<room_context>. Đừng mở lại — dùng thông tin đó và làm bước tiếp theo CHƯA làm "
+        "(nếu thật sự cần mở lại thì trả lại đúng hành động này)"
+    )
 
 
 def _call(
@@ -195,9 +252,15 @@ def run_agent_step(
     if otp is not None:
         return _handoff(otp, "trang yêu cầu mã xác thực một lần của chủ thẻ → bàn giao, Agent không tự nhập")
 
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     vision_slot, vision_available = _vision_state(user_text)
+
+    # 0b. Lối tắt $0: runtime vừa xoay xong bánh số theo set_lock_wheels (model bị cấm tự bấm bánh) -> mở chốt ngay.
+    unlock = _unlock_after_wheels(snapshot, user_text)
+    if unlock is not None:
+        return unlock
+
+    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     model = str(route.get("model") or "")
     effort = str(route.get("reasoning_effort") or "default")
 
@@ -219,6 +282,11 @@ def run_agent_step(
             errs = validate_action(
                 parsed, snapshot, route, vision_slot=vision_slot, vision_available=vision_available,
             )
+            if not errs and calls == 1:
+                # Chỉ nhắc ở lượt đầu; nếu model vẫn khăng khăng ở lượt sửa thì tôn trọng lựa chọn đó.
+                loop = _loop_warning(parsed, snapshot, user_text)
+                if loop:
+                    errs = [loop]
             if not errs:
                 return parsed
             feedback = errs
