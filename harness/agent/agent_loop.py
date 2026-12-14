@@ -21,6 +21,19 @@ MAX_CALLS = 3
 _EDITABLE_ROLES = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
 _WHEEL_RE = re.compile(r"bánh số", re.I)  # runtime xoay bánh theo đúng nhãn này
 _UNLOCK_RE = re.compile(r"mở chốt|mở khóa|mở khoá", re.I)
+# Planner → Executor: model lập kế hoạch viết lưu ý tại thời điểm cần quyết định; model rẻ (route) làm theo.
+_PLANNER_MODEL = "gemini-3.5-flash-lite"
+_PLANNER_STRONG = "gemini-3.8-flash"
+_MAX_NOTES_CHARS = 900
+_NOTES: dict[str, dict[str, str]] = {}  # theo phiên chạy: {"key": khóa thời điểm quyết định, "notes": lưu ý}
+_PLANNER_INSTRUCTION = (
+    "\n\n<planner_task>\nBạn là bước LẬP KẾ HOẠCH cho khu vực hiện tại. Trả về ĐÚNG MỘT JSON object dạng\n"
+    '{"notes": "<tối đa 6 dòng>", "action": {<hành động JSON cho bước này theo đúng 1 trong 8 mẫu>}}\n'
+    "Trong notes ghi ngắn gọn, chỉ dựa trên bằng chứng có trong prompt (cận cảnh đã đọc, verified_facts, "
+    "alerts, kết luận sau submit): (1) các giá trị cụ thể cần dùng và nguồn của chúng; (2) kết luận khi áp "
+    "quy tắc/quy chế đang niêm yết vào dữ kiện của phiên này; (3) các bước còn lại theo thứ tự (theo nhãn ô/nút "
+    "và vùng chứa); (4) bẫy cần tránh. Không suy đoán giá trị chưa thấy trên trang.\n</planner_task>"
+)
 _REF_TYPES = ("click_ref", "fill_ref", "select_ref", "check_ref")
 _ALLOWED_TYPES = frozenset({
     "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
@@ -164,6 +177,30 @@ def validate_action(
     return errs
 
 
+def _session_key(snapshot: Snapshot, ctx: Mapping[str, Any]) -> str:
+    """Khóa phiên chạy: đường dẫn phiên trong URL (mỗi lượt chạy một phiên riêng), dự phòng case/run."""
+    url = str(snapshot.get("url") or "")
+    m = re.search(r"/s/([^/]+)/", url)
+    if m:
+        return m.group(1)
+    return f"{ctx.get('case_id', '')}#{ctx.get('run_index', '')}"
+
+
+def _decision_key(snapshot: Snapshot, route: Mapping[str, Any]) -> str | None:
+    """Thời điểm cần quyết định = có ô lựa chọn (combobox), cảnh báo role=alert hoặc ô aria-invalid.
+
+    Chỉ dựa vào tín hiệu WAI-ARIA, không dựa vào chữ của đề. Khóa đổi khi sang bối cảnh khác hoặc khi trang
+    vừa báo lỗi mới -> lưu ý được viết lại; còn lại dùng tiếp lưu ý cũ.
+    """
+    refs = list(_visible_refs(snapshot).values())
+    has_choice = any(r.get("role") == "combobox" for r in refs)
+    invalid = sorted(str(r.get("name") or "") for r in refs if r.get("aria_invalid"))
+    alerts = [" ".join(str(a).split())[:160] for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    if not (has_choice or invalid or alerts):
+        return None
+    return "|".join([str(route.get("context_id") or "?"), ";".join(alerts), ";".join(invalid)])
+
+
 def _unlock_after_wheels(snapshot: Snapshot, user_text: str) -> dict[str, Any] | None:
     """Hành động gần nhất là xoay bánh số (do hàng đợi set_lock_wheels của runtime) -> bấm nút mở chốt cùng vùng."""
     done = [ln for ln in user_text.splitlines() if "ĐÃ CHẠY" in ln or "THỰC THI LỖI" in ln or "BỊ CỔNG" in ln]
@@ -189,10 +226,13 @@ def _unlock_after_wheels(snapshot: Snapshot, user_text: str) -> dict[str, Any] |
 
 def _loop_warning(action: Mapping[str, Any], snapshot: Snapshot, user_text: str) -> str:
     """Phát hiện vòng lặp mở lại cùng một đồ vật nền phòng (đếm trong lịch sử `ĐÃ CHẠY` của `<room_context>`)."""
-    if action.get("type") != "click_ref":
-        return ""
+    atype = str(action.get("type") or "")
     item = _visible_refs(snapshot).get(str(action.get("ref") or ""))
-    if item is None or str(item.get("region") or "") != "Căn phòng":
+    if item is None:
+        return ""
+    if atype in ("fill_ref", "select_ref", "check_ref"):
+        return _refill_warning(atype, item, action, user_text)
+    if atype != "click_ref" or str(item.get("region") or "") != "Căn phòng":
         return ""
     name = str(item.get("name") or "")
     tag = f"«{name}»"
@@ -203,6 +243,28 @@ def _loop_warning(action: Mapping[str, Any], snapshot: Snapshot, user_text: str)
         f"bạn đã mở «{name}» {n} lần trong phòng này; chữ của nó đã lưu ở mục 'Các cận cảnh đã mở' trong "
         "<room_context>. Đừng mở lại — dùng thông tin đó và làm bước tiếp theo CHƯA làm "
         "(nếu thật sự cần mở lại thì trả lại đúng hành động này)"
+    )
+
+
+def _refill_warning(atype: str, item: Mapping[str, Any], action: Mapping[str, Any], user_text: str) -> str:
+    """Điền/chọn lại đúng giá trị cũ cho cùng một ô trong cùng phiên bản form (sau lần submit gần nhất) là thừa.
+
+    `aria-invalid` + `described_by` chỉ được trang cập nhật khi gửi lại form, nên ô vẫn "báo lỗi" dù đã điền.
+    """
+    history = [ln for ln in user_text.splitlines() if "ĐÃ CHẠY" in ln or "KẾT LUẬN SAU SUBMIT" in ln]
+    last_submit = max((i for i, ln in enumerate(history) if "KẾT LUẬN SAU SUBMIT" in ln), default=-1)
+    tag = f"«{item.get('name') or ''}»"
+    value = str(action.get("value") or "")
+    hits = 0
+    for ln in history[last_submit + 1:]:
+        if "ĐÃ CHẠY" in ln and atype in ln and tag in ln and (atype == "check_ref" or repr(value) in ln):
+            hits += 1
+    if hits < 1:
+        return ""
+    return (
+        f"ô {tag} đã được {atype} = {value!r} thành công trong biểu mẫu hiện tại (xem lịch sử ĐÃ CHẠY). "
+        "aria-invalid/described_by chỉ cập nhật sau khi GỬI LẠI form nên ô vẫn hiện lỗi — đừng làm lại; hãy xử lý ô "
+        "bắt buộc khác CHƯA làm hoặc bấm gửi khi đã đủ (nếu thật sự cần làm lại thì trả lại đúng hành động này)"
     )
 
 
@@ -266,7 +328,40 @@ def run_agent_step(
 
     calls = 0
     feedback: list[str] = []
-    while calls < MAX_CALLS - 1:  # chừa 1 lượt dư phòng runtime; thực tế 1–2 lượt/bước
+
+    # 1. Planner → Executor: tại thời điểm cần quyết định (theo tín hiệu cấu trúc), model mạnh viết lưu ý 1 lần
+    #    từ chính bằng chứng trên trang của phiên này; các bước sau model rẻ làm theo lưu ý.
+    session = _session_key(snapshot, ctx)
+    dkey = _decision_key(snapshot, route)
+    cached = _NOTES.get(session)
+    if dkey is not None and (cached is None or cached.get("key") != dkey):
+        planner = _PLANNER_STRONG if int(ctx.get("consecutive_failures") or 0) >= 2 else _PLANNER_MODEL
+        parsed = _call(llm_tools, sys_p, user_text + _PLANNER_INSTRUCTION, route, planner, "low")
+        calls += 1
+        notes = str((parsed or {}).get("notes") or "").strip()
+        if notes:
+            _NOTES[session] = {"key": dkey, "notes": notes[:_MAX_NOTES_CHARS]}
+        action = (parsed or {}).get("action")
+        if isinstance(action, dict):
+            errs = validate_action(action, snapshot, route, vision_slot=vision_slot, vision_available=vision_available)
+            if not errs:
+                return action
+            feedback = errs
+        elif parsed is not None and parsed.get("type"):
+            # Model trả thẳng hành động thay vì {notes, action}: vẫn dùng được nếu hợp lệ.
+            errs = validate_action(parsed, snapshot, route, vision_slot=vision_slot, vision_available=vision_available)
+            if not errs:
+                return parsed
+            feedback = errs
+        cached = _NOTES.get(session)
+    if dkey is not None and cached and cached.get("key") == dkey:
+        user_text = (
+            f"{user_text}\n\n<strategy_notes>\n(Lưu ý do model lập kế hoạch viết từ bằng chứng của phiên này; "
+            f"nếu mâu thuẫn với current_snapshot thì tin trang.)\n{cached['notes']}\n</strategy_notes>"
+        )
+
+    max_calls = MAX_CALLS if calls else MAX_CALLS - 1
+    while calls < max_calls:  # thường chỉ 1 lượt; tối đa 3 khi có lượt lập kế hoạch
         prompt = user_text
         if feedback:
             prompt = (

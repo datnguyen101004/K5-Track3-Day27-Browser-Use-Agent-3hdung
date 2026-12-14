@@ -34,7 +34,10 @@ CTX_CHAMBER = "khi_ap"
 CTX_CASHIER = "thu_ngan"
 
 # Bậc model gốc (chỉ số trong danh sách bậc) và mức suy nghĩ cho từng bối cảnh.
-_BASE_TIER = {CTX_LOBBY: 0, CTX_SHELF: 0, CTX_CHAMBER: 1, CTX_CASHIER: 2}
+# Executor luôn là model rẻ nhất: thời điểm cần quyết định (combobox / alert / aria-invalid) do agent_loop gọi
+# model lập kế hoạch viết lưu ý 1 lần (Planner → Executor). Đo thật: Thu Ngân đề 2 tốn $0.0295 khi nâng
+# executor lên gemini-3.8-flash cho cả 6 bước điền lại form.
+_BASE_TIER = {CTX_LOBBY: 0, CTX_SHELF: 0, CTX_CHAMBER: 0, CTX_CASHIER: 0}
 _SUBGOAL = {
     CTX_LOBBY: "xác thực thẻ thành viên bằng dữ kiện ủy thác",
     CTX_SHELF: "đọc yêu cầu + ngăn thẻ, nhận diện ấn bản trên kệ, mở hộp khóa",
@@ -155,7 +158,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     visual = count_shelf_images(snapshot) >= 3
 
     tiers = _available_chat_models()
-    tier = _BASE_TIER.get(context_id or "", 1)
+    tier = _BASE_TIER.get(context_id or "", 0)
     # Giữ "low": thử "none" thì model rẻ nhất mất khả năng theo dõi tiến độ và lặp mở/đóng cùng một đồ vật.
     effort = "low"
     reasons: list[str] = [f"context={context_id or 'full'}"]
@@ -169,9 +172,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         tier = min(tier, 1)
         reasons.append("ô one-time-code → bàn giao")
     if new_alert or has_invalid:
-        tier += 1
-        effort = "medium"
-        reasons.append("có alert/aria-invalid → nâng 1 bậc")
+        reasons.append("có alert/aria-invalid → agent_loop gọi model lập kế hoạch viết lưu ý")
     if failures >= 2 or upgrade_requested:
         tier += 1
         effort = "medium"
