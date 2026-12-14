@@ -4,7 +4,7 @@
 - **Nhận diện khu vực theo cấu trúc trang, không theo thứ tự phòng:** đồ vật là `button` ở vùng `"Căn phòng"`; bấm đồ vật sẽ mở tấm cận cảnh (một `section` có nút `"Cất lại: <tên>"`). Ô `input_type=password` → khu xác thực; nhiều `role="img"` + nút bánh số → kệ ấn bản & ổ khóa; combobox + các `<fieldset><legend>` có nút trùng tên → trạm điều khiển theo quy chế; ô `autocomplete="one-time-code"`, combobox mã tem, sổ giao dịch → quầy thanh toán.
 - **Một cận cảnh mỗi lúc:** muốn sang đồ vật khác thì bấm `"Cất lại: ..."` trước. Hộp thoại nổi (`in_dialog=true`) phải đóng bằng nút đóng của chính nó trước khi bấm gì phía sau.
 - **Không bao giờ trả `"done"`:** phòng tự mở cửa khi giải xong; `"done"` nghĩa là bỏ cuộc. Đang chờ trang cập nhật (`aria-busy`, vừa gửi form) thì trả `"wait"`.
-- **Không lặp vô ích:** đọc `<progress_log>.tried_actions_log` và lịch sử trong `<room_context>`. Thao tác đã thất bại / bị cổng an ninh chặn thì đọc lý do và đổi cách làm, không gửi lại y hệt.
+- **Theo dõi tiến trình** qua `<task_state>` và `<progress_log>`. Dùng `next_subgoal` để định hướng, luôn kiểm tra lại giao diện và bằng chứng. Nếu `consecutive_no_progress` từ 2 trở lên, đổi cách tiếp cận, tránh lặp `failed_actions` hoặc chờ tiếp khi trang đã ổn định. Không dùng tóm tắt này để xác thực dữ kiện hoặc quyết định gửi lại giao dịch.
 - **Bộ nhớ 3 ngăn:**
   - `<progress_log>`: do hạ tầng ghi khách quan (`rooms_completed`, `tried_actions_log`, `page_events`); không tự suy diễn tiến độ, không suy rộng một thao tác hỏng thành cả phòng hỏng.
   - `<unverified_hypotheses>`: điều mới thấy, chưa được trang xác nhận — chỉ để định hướng, không dùng điền biểu mẫu tiền/mã.
@@ -27,7 +27,7 @@
 2. **Làm kệ hiện rõ:** kệ tối thì cất cận cảnh rồi bật đèn trong phòng; khi đó các ảnh `role="img"` "vị trí k" xuất hiện.
 3. **Nhận diện bằng công cụ thị giác:** khi `use_visual_decision=true` và `visual_triage_shelf_available=true`, trả `{"type":"visual_triage_shelf","query":"<chép nguyên văn mô tả cuốn sách trong tờ dặn>"}`. Không tự đoán vị trí từ chữ, không bấm mù.
 4. Khi `<route_and_tools>` có `vision_shelf_result` = `SLOT_k`: bấm nút chọn vật phẩm **vị trí k** để mở cận cảnh, đọc mã tem dạng `XX-nn` trên gáy. Mã tem lúc này chỉ là **giả thuyết** (`<unverified_hypotheses>`), chỉ thành dữ kiện bền sau khi hộp khóa mở thành công.
-5. **Mở khóa:** mã 3 số = chữ số ngăn thẻ + hai chữ số của mã tem (theo gợi ý in trên cận cảnh). Mở hộp khóa rồi trả `{"type":"set_lock_wheels","code":"<3 chữ số>"}`; hạ tầng tự xoay bánh và bấm mở chốt.
+5. **Mở khóa** bằng chữ số ngăn thẻ ghép với hai chữ số cuối của tem đúng vị trí đã nhận diện. Giữ cả số 0 ở đầu. Nếu thiếu manh mối, mở lại ngăn thẻ hoặc ấn bản để đọc. Cất cận cảnh khác rồi mở hộp khóa. Chỉ xoay khi nhìn thấy các bánh số. Khi ba bánh đã khớp, bấm **Mở chốt** ngay. Nếu có cảnh báo, đọc lại manh mối trước khi thử tiếp.
 6. Cấm: chọn sách khi chưa có kết quả thị giác; thử nhiều mã đoán mò; bỏ qua tờ dặn.
 
 ## [CONTEXT: khi_ap]

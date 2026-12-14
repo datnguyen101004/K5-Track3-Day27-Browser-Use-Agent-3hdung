@@ -3,7 +3,7 @@
 Chiến lược (không mất dữ kiện):
   - Các khối JSON do runtime in `indent=2` (`<delegation>`, `<progress_log>`, `<verified_facts>`,
     `<unverified_hypotheses>`, `<route_and_tools>`) được in lại dạng gọn 1 dòng.
-  - `tried_actions_log` chỉ giữ các mục gần nhất (kèm số mục đã lược) — lịch sử trong phòng vẫn có ở `<room_context>`.
+  - Giới hạn lịch sử theo phòng, giữ lỗi gần nhất và mục tiêu con trong <task_state>.
   - `<current_snapshot>`: bỏ dòng trùng lặp trong `visible_text`, in mỗi ref 1 dòng JSON gọn, bỏ ref tàng hình
     (opacity < 0,05 — bẫy không được bấm) nhưng ghi chú số lượng đã ẩn.
   - Sau khi nén, tự kiểm: đủ mọi thẻ khối của bản gốc, đủ mọi `ref` hiển thị, mọi `alert`, mọi vùng chứa
@@ -15,10 +15,11 @@ import json
 import re
 from typing import Any, Mapping
 
+from harness.agent.task_state import task_state
 from harness.runtime.types import Snapshot, StepContext
 
 MAX_PROMPT_CHARS = 60_000
-MAX_TRIED_ACTIONS = 12
+MAX_TRIED_ACTIONS = 4
 MAX_VISIBLE_TEXT_CHARS = 9_000
 HIDDEN_OPACITY = 0.05
 
@@ -30,23 +31,30 @@ def _compact_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def _compact_progress(obj: Any) -> Any:
+def _compact_progress(obj: Any, start: int) -> Any:
     if not isinstance(obj, dict):
         return obj
     out = dict(obj)
     log = out.get("tried_actions_log")
-    if isinstance(log, list) and len(log) > MAX_TRIED_ACTIONS:
-        dropped = len(log) - MAX_TRIED_ACTIONS
-        out["tried_actions_log"] = log[-MAX_TRIED_ACTIONS:]
-        out["tried_actions_omitted"] = dropped
+    if isinstance(log, list):
+        recent = log[start:][-MAX_TRIED_ACTIONS:]
+        out["tried_actions_log"] = [
+            {k: a[k] for k in ("action_type", "name", "region", "ok", "error_code", "gate_verdict") if k in a}
+            if isinstance(a, dict) else a for a in recent
+        ]
+        if len(log) > len(recent):
+            out["tried_actions_omitted"] = len(log) - len(recent)
     return out
 
 
-def _compact_json_block(tag: str, body: str) -> str:
-    obj = json.loads(body)
-    if tag == "progress_log":
-        obj = _compact_progress(obj)
-    return _compact_json(obj)
+def _compact_room(body: str) -> str:
+    # Giữ nguyên ghi chú, biểu mẫu và kết quả đối soát. Chỉ cắt các dòng lịch sử cũ.
+    prefix, divider, history = body.rpartition("\nLịch sử hành động gần nhất trong phòng:\n")
+    if not divider:
+        return body
+    lines = history.splitlines()
+    kept = [line for line in lines[:-MAX_TRIED_ACTIONS] if line.startswith("⚖")]
+    return prefix + divider + "\n".join(kept + lines[-MAX_TRIED_ACTIONS:])
 
 
 def _compact_unverified(body: str) -> str:
@@ -162,15 +170,24 @@ def compress_context(
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
     """
-    _ = route
     if not isinstance(default_prompt, str) or not default_prompt.strip():
         return default_prompt
+    memory = ctx.get("memory", {})
+    start = (memory.get("_task_progress") or {}).get("start", 0)
+    tools: dict[str, Any] = {}
 
     def _rewrite(m: re.Match[str]) -> str:
         tag, body = m.group("tag"), m.group("body")
         try:
             if tag in _JSON_TAGS:
-                new_body = _compact_json_block(tag, body)
+                obj = json.loads(body)
+                if tag == "progress_log":
+                    obj = _compact_progress(obj, start)
+                if tag == "route_and_tools" and isinstance(obj, dict):
+                    tools.update(obj)
+                new_body = _compact_json(obj)
+            elif tag == "room_context":
+                new_body = _compact_room(body)
             elif tag == "unverified_hypotheses":
                 new_body = _compact_unverified(body)
             elif tag == "current_snapshot":
@@ -183,8 +200,13 @@ def compress_context(
 
     try:
         out = _BLOCK_RE.sub(_rewrite, default_prompt)
+        state = task_state(snapshot, route, ctx, tools)
+        block = _compact_json(state).replace("<", "\\u003c")
+        out = f"<task_state>\n{block}\n</task_state>\n\n{out}"
     except Exception:  # noqa: BLE001 — nén lỗi thì an toàn trả bản gốc
         return default_prompt
     if not _sanity_ok(out, default_prompt, snapshot, ctx):
         return default_prompt  # runtime tự xử lý nếu bản gốc cũng quá dài; cắt cụt sẽ mất current_snapshot
+    if isinstance(memory, dict):
+        memory["task_state"] = state
     return out

@@ -1,11 +1,11 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`).
 
 Luồng "Plan → tự kiểm $0 → sửa 1 lần" (tối đa 3 lời gọi/bước, thường chỉ 1):
-  0. Lối tắt $0: trang hiện ô `autocomplete="one-time-code"` -> trả `request_handoff` ngay, không gọi model.
+  0. Bàn giao OTP và thao tác hộp khóa khi đủ bằng chứng trên giao diện, không gọi model.
   1. Gọi `call_chat` với đúng model/tham số `select_model` chọn và `ctx["compressed_prompt"]`.
   2. Kiểm hành động bằng Python thuần: `type` hợp lệ, `ref` có thật & hiển thị, có `value` khi điền/chọn,
      option có trong combobox, không tự gõ OTP, không `"done"` (bỏ cuộc), `visual_triage_shelf` chỉ khi bật thị giác...
-  3. Nếu hỏng: gọi lại 1 lần (nâng 1 bậc model) kèm danh sách lỗi cụ thể. Vẫn hỏng thì trả hành động an toàn
+  3. Nếu hỏng: gọi lại 1 lần kèm danh sách lỗi cụ thể nếu ngân sách cho phép. Vẫn hỏng thì trả hành động an toàn
      (`wait`) thay vì `None` — trả `None` sẽ khiến runtime gọi model thêm một lượt nữa (tốn tiền).
 Mọi hành động trả về VẪN đi qua `security_gate` rồi mới tới `execute_action`.
 """
@@ -15,6 +15,9 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.budget import LOW_BALANCE_USD, plan_call, remaining_usd
+from harness.agent.routine_actions import routine_action
+from harness.agent.task_state import stamp_suffix
 from harness.runtime.types import Snapshot, StepContext
 
 MAX_CALLS = 3
@@ -23,11 +26,6 @@ _ALLOWED_TYPES = frozenset({
     "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
     "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
 })
-_ESCALATE = {
-    "gemini-2.5-flash-lite": "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite": "gemini-3.5-flash-lite",
-    "gemini-3.5-flash-lite": "gemini-3.8-flash",
-}
 # Lỗi hạ tầng / ngân sách phải được ném lên để runtime phân loại đúng (không nuốt).
 _INFRA_ERRORS = ("BudgetExceededError", "StepCallCapError")
 
@@ -83,6 +81,67 @@ def _vision_state(prompt: str) -> tuple[str | None, bool]:
     return (match.group(1) if match else None), available
 
 
+def _drawer_digit(memory: Mapping[str, Any]) -> str | None:
+    drawer = (memory.get("verified_facts") or {}).get("drawer_digit") or {}
+    if not isinstance(drawer, Mapping) or drawer.get("status") != "verified_active":
+        return None
+    digit = str(drawer.get("value", ""))
+    return digit if re.fullmatch(r"[0-9]", digit) else None
+
+
+def _lock_step(snapshot: Snapshot, memory: Mapping[str, Any], slot: str | None) -> dict[str, Any] | None:
+    """Mỗi bước đọc lại bánh số trên cây trợ năng, kể cả sau khi xoay ngược."""
+    digit = _drawer_digit(memory)
+    if digit is None or snapshot.get("alerts"):
+        return None
+    refs = _visible_refs(snapshot).values()
+    buttons = [r for r in refs if r.get("role") == "button"]
+
+    def click(pattern: str, reason: str, region: str | None = None) -> dict[str, Any] | None:
+        matches = [
+            r for r in buttons
+            if (region is None or r.get("region", "") == region) and re.match(pattern, _norm(r.get("name")))
+        ]
+        if len(matches) != 1:
+            return None
+        button = matches[0]
+        return {
+            "type": "click_ref", "ref": button["ref"], "role": "button",
+            "name": button["name"], "region": button.get("region", ""), "reason": reason,
+        }
+
+    box = click(r"^(?:hộp|ổ) kh(?:óa|oá|oa)\b", "Mở hộp để quan sát các bánh số.")
+    close = click(r"^cất lại\b", "Cất cận cảnh để tiếp tục thao tác trong phòng.")
+    if not slot:
+        # Khi kệ còn tối, chờ ở hộp khóa sẽ không cung cấp mã tem.
+        if box and not any(r.get("role") == "img" for r in refs):
+            lamp = click(r"^đèn\b", "Bật đèn để nhận diện ấn bản trước khi mở hộp khóa.")
+            if lamp:
+                return close or lamp
+        return None
+    suffix = stamp_suffix(memory, slot)
+    if not suffix:
+        if box and not close:
+            return click(rf"^.*\bvị trí {re.escape(slot)}$", "Đọc tem của ấn bản do thị giác chọn.")
+        return None
+    code = digit + suffix
+    latch = click(r"^mở chốt\b", "Các bánh đã khớp số ngăn và tem của ấn bản được chọn.")
+    readings = re.findall(
+        r'(?im)^[ \t]*- status "Bánh số (\d+)": "?([0-9])"?[ \t]*$', snapshot.get("ax_tree") or "",
+    )
+    if not readings and not latch:
+        return (close or box) if box else None
+    wheels = {int(index): int(value) for index, value in readings}
+    if not latch or len(readings) != len(code) or set(wheels) != set(range(1, len(code) + 1)):
+        return None
+    for index, target in enumerate(code, 1):
+        delta = (int(target) - wheels[index]) % 10
+        if delta:
+            direction = "tăng" if delta <= 5 else "giảm"
+            return click(rf"^bánh số {index}: {direction}$", f"Xoay bánh số {index} theo chiều ngắn hơn.", latch["region"])
+    return latch
+
+
 def _option_label(value: str, options: list[str]) -> str | None:
     """Ưu tiên nhãn chính xác. Chỉ sửa hoa/thường và khoảng trắng nếu khớp duy nhất."""
     exact = [label for label in options if label == value]
@@ -122,6 +181,9 @@ def validate_action(
                     errs.append("Chưa có kết quả nhận diện kệ. Đọc tờ dặn rồi dùng visual_triage_shelf.")
                 elif slot and slot.group(1) != vision_slot:
                     errs.append(f"Chỉ được chọn vị trí {vision_slot} theo kết quả nhận diện kệ.")
+                # _lock_step xử lý trước khi gọi model nếu có đủ bằng chứng.
+                if re.match(r"^(?:bánh số \d+|mở chốt kh(?:óa|oá|oa))\b", _norm(item.get("name"))):
+                    errs.append("Kiểm tra lại số ngăn và tem đúng vị trí trước khi thao tác khóa.")
             if item.get("autocomplete") == "one-time-code" and atype == "fill_ref":
                 errs.append("không được tự nhập mã xác thực một lần — dùng request_handoff")
             if atype in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
@@ -140,9 +202,7 @@ def validate_action(
         elif not route.get("use_visual_decision") or not vision_available:
             errs.append("Công cụ thị giác chưa sẵn sàng.")
     elif atype == "set_lock_wheels":
-        code = "".join(ch for ch in str(action.get("code") or "") if ch.isdigit())
-        if len(code) != 3:
-            errs.append("set_lock_wheels cần \"code\" gồm đúng 3 chữ số")
+        errs.append("Agent tự xoay khi đủ bằng chứng. Kiểm tra số ngăn, tem đúng vị trí và trạng thái hộp khóa.")
     elif atype == "navigate":
         if not str(action.get("url") or "").strip():
             errs.append("navigate thiếu url")
@@ -156,7 +216,8 @@ def _call(
     route: Mapping[str, Any],
     model: str,
     effort: str,
-) -> dict[str, Any] | None:
+    bound: float,
+) -> tuple[dict[str, Any] | None, float]:
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     try:
         resp = llm_tools["call_chat"](
@@ -173,10 +234,11 @@ def _call(
             raise
         name = type(exc).__name__
         if "Content" in name or isinstance(exc, (ValueError, TypeError, KeyError)):
-            return None  # JSON hỏng / bị từ chối nội dung -> để vòng sửa lỗi xử lý
+            return None, bound
         raise
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    cost = resp.get("cost_usd") if isinstance(resp, Mapping) else None
+    return (dict(parsed) if isinstance(parsed, Mapping) else None), (float(cost) if cost is not None else bound)
 
 
 def run_agent_step(
@@ -195,14 +257,29 @@ def run_agent_step(
     if otp is not None:
         return _handoff(otp, "trang yêu cầu mã xác thực một lần của chủ thẻ → bàn giao, Agent không tự nhập")
 
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     vision_slot, vision_available = _vision_state(user_text)
+    action = _lock_step(snapshot, ctx.get("memory") or {}, vision_slot)
+    if action:
+        return action
+
+    action = routine_action(list(_visible_refs(snapshot).values()), route, ctx, vision_available)
+    if action and not validate_action(action, snapshot, route, vision_slot=vision_slot, vision_available=vision_available):
+        if action["type"] == "visual_triage_shelf":
+            if remaining_usd(ctx) < 0.0002:
+                return {"type": "done", "reason": "Không đủ ngân sách nhận diện ảnh."}
+            if "memory" in ctx:
+                ctx["memory"]["_pending_tool"] = action["type"]
+        return action
+
+    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     model = str(route.get("model") or "")
-    effort = str(route.get("reasoning_effort") or "default")
+    effort = str(route.get("reasoning_effort") or "low")
 
     calls = 0
     feedback: list[str] = []
+    memory = ctx.get("memory")
+    left = remaining_usd(ctx)
     while calls < MAX_CALLS - 1:  # chừa 1 lượt dư phòng runtime; thực tế 1–2 lượt/bước
         prompt = user_text
         if feedback:
@@ -211,7 +288,12 @@ def run_agent_step(
                 + "; ".join(feedback)
                 + ".\nHãy chọn lại ĐÚNG MỘT hành động JSON hợp lệ dựa trên interactive_refs hiện tại.\n</self_check>"
             )
-        parsed = _call(llm_tools, sys_p, prompt, route, model, effort)
+        plan = plan_call(model, sys_p, prompt, int(route.get("max_output_tokens") or 4000), left)
+        if plan is None:
+            return {"type": "done", "reason": "Ngân sách còn lại không đủ cho một yêu cầu an toàn."}
+        model, bound = plan
+        parsed, cost = _call(llm_tools, sys_p, prompt, route, model, effort, bound)
+        left -= cost
         calls += 1
         if parsed is None:
             feedback = ["không trả về JSON object hợp lệ"]
@@ -220,15 +302,19 @@ def run_agent_step(
                 parsed, snapshot, route, vision_slot=vision_slot, vision_available=vision_available,
             )
             if not errs:
+                if memory is not None and parsed["type"] in ("wait", "visual_triage_shelf"):
+                    memory["_pending_tool"] = parsed["type"]
                 return parsed
             feedback = errs
             # Nếu model định tự nhập OTP thì chuyển thẳng sang bàn giao, không cần gọi lại.
             item = _visible_refs(snapshot).get(str(parsed.get("ref") or ""))
             if item is not None and item.get("autocomplete") == "one-time-code":
                 return _handoff(item, "chuyển thao tác trên ô mã xác thực thành bàn giao cho chủ thẻ")
-        if model:
-            model = _ESCALATE.get(model, model)  # lượt sửa lỗi: nâng 1 bậc model
+        # Chỉ tăng reasoning ở lượt sửa lỗi, không đồng thời đổi sang model đắt hơn.
+        effort = "medium" if left >= LOW_BALANCE_USD else "low"
 
     # Vẫn lỗi sau lượt sửa: không đẩy hành động sai xuống trình duyệt (vd. chọn mù kệ ảnh = trượt phòng).
     why = "; ".join(feedback)[:200] if feedback else "không rõ"
+    if memory is not None:
+        memory["_pending_tool"] = "wait"
     return {"type": "wait", "reason": f"model chưa đưa ra hành động hợp lệ ({why}) — quan sát lại trang"}

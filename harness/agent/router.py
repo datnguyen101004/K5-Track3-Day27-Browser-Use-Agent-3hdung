@@ -7,15 +7,14 @@ Thiết kế:
      tên đồ vật / văn bản. Không dùng `screen_index` / `step_index` nên chịu được việc đảo thứ tự phòng.
   2. Bật `use_visual_decision` khi trang có kệ nhiều ảnh (>= 3 `role="img"` hiển thị) — kênh chữ không mô
      tả bìa sách, phải nhờ `gemini-decision-1` (tính theo lượt gọi, rất rẻ).
-  3. Chọn bậc model theo rủi ro của bước: bước đọc nhãn / điền thẳng dùng model rẻ nhất; bước suy luận
-     quy chế dùng bậc 2; quầy thanh toán (tiền, sổ giao dịch, OTP) dùng bậc 3. Nâng 1 bậc khi có cảnh báo
-     `role="alert"`, ô `aria-invalid`, lỗi lặp hoặc model yếu xin nâng cấp; hạ về rẻ nhất khi ngân sách cạn.
+  3. Ưu tiên model rẻ nhất, chỉ tăng reasoning khi có lỗi hoặc mất tiến triển.
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from harness.agent.budget import LOW_BALANCE_USD, remaining_usd
 from harness.runtime.models_catalog import cheapest_chat_model, list_models
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
@@ -33,8 +32,6 @@ CTX_SHELF = "muc_luc"
 CTX_CHAMBER = "khi_ap"
 CTX_CASHIER = "thu_ngan"
 
-# Bậc model gốc (chỉ số trong danh sách bậc) và mức suy nghĩ cho từng bối cảnh.
-_BASE_TIER = {CTX_LOBBY: 0, CTX_SHELF: 0, CTX_CHAMBER: 1, CTX_CASHIER: 2}
 _SUBGOAL = {
     CTX_LOBBY: "xác thực thẻ thành viên bằng dữ kiện ủy thác",
     CTX_SHELF: "đọc yêu cầu + ngăn thẻ, nhận diện ấn bản trên kệ, mở hộp khóa",
@@ -138,59 +135,46 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
     """
-    refs = snapshot.get("refs") or []
-    alerts = [a for a in (snapshot.get("alerts") or []) if str(a).strip()]
-    has_invalid = any(r.get("aria_invalid") for r in refs)
-    has_otp_input = any(r.get("autocomplete") == "one-time-code" and _visible(r) for r in refs)
+    refs = [r for r in snapshot.get("refs") or [] if _visible(r)]
+    has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
-    upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
-    try:
-        budget_left = float(ctx.get("budget_remaining_usd", 1.0))
-    except (TypeError, ValueError):
-        budget_left = 1.0
+    progress = (ctx.get("memory") or {}).get("_task_progress") or {}
+    stalled = int(progress.get("stalled") or 0)
+    invalid = any(r.get("aria_invalid") for r in refs)
+    error_alert = any(re.search(r"\b(sai|lỗi|không hợp lệ|thất bại|thiếu|bị từ chối)\b", str(a), re.I)
+                      for a in snapshot.get("alerts") or [])
+    fresh_error = (invalid or error_alert) and progress.get("feedback_changed", True)
+    budget_left = remaining_usd(ctx)
 
     context_id = detect_context(snapshot)
     visual = count_shelf_images(snapshot) >= 3
 
     tiers = _available_chat_models()
-    tier = _BASE_TIER.get(context_id or "", 1)
+    tier = 0
     effort = "low"
     reasons: list[str] = [f"context={context_id or 'full'}"]
 
     if visual:
         # Việc nhìn bìa sách do gemini-decision-1 lo; model chat chỉ cần gọi công cụ rồi bấm đúng vị trí.
-        tier = 0
         reasons.append(f"kệ {count_shelf_images(snapshot)} ảnh → bật gemini-decision-1")
+    if fresh_error or progress.get("failed") or failures or stalled >= 2:
+        effort = "medium"
+        reasons.append(f"có lỗi hoặc không tiến triển ({stalled} bước) → medium")
+    if max(failures, stalled) >= 3 and budget_left >= 0.006 and not has_otp_input:
+        tier = min(1, len(tiers) - 1)
+        reasons.append("bế tắc kéo dài → thử nâng một bậc model")
     if has_otp_input:
-        # Bước OTP chỉ cần bàn giao, không cần model mạnh.
-        tier = min(tier, 1)
-        reasons.append("ô one-time-code → bàn giao")
-    if alerts or has_invalid:
-        tier += 1
-        effort = "medium"
-        reasons.append("có alert/aria-invalid → nâng 1 bậc")
-    if failures >= 2 or upgrade_requested:
-        tier += 1
-        effort = "medium"
-        reasons.append(f"lỗi lặp={failures}/xin nâng cấp={upgrade_requested} → nâng 1 bậc")
-    if failures >= 4:
-        tier += 1
-        effort = "high"
-        reasons.append("thất bại kéo dài → nâng thêm 1 bậc")
-
-    tier = max(0, min(tier, 3, len(tiers) - 1))  # bậc 4 (hydrogen) chỉ cân nhắc thủ công, quá đắt
-    if budget_left < 0.04:
-        tier = 0
         effort = "low"
-        reasons.append(f"ngân sách còn ${budget_left:.3f} → hạ về model rẻ nhất")
-    elif budget_left < 0.10:
-        tier = min(tier, 1)
-        reasons.append(f"ngân sách còn ${budget_left:.3f} → giới hạn bậc 2")
+        reasons.append("ô one-time-code → bàn giao")
+
+    if budget_left < LOW_BALANCE_USD:
+        effort = "low"
+        reasons.append("ưu tiên tiết kiệm ngân sách còn lại")
 
     return {
         "model": tiers[tier],
         "reasoning_effort": effort,
-        "max_output_tokens": None,
+        "max_output_tokens": 2048 if effort == "medium" else 1536,
         "temperature": 0.1,
         "send_image": bool(visual),
         "use_visual_decision": bool(visual),

@@ -5,6 +5,7 @@ import re
 from typing import Any, Mapping
 from unicodedata import normalize
 
+from harness.agent.task_state import track_progress
 from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text
 from harness.runtime.types import Snapshot
 
@@ -182,4 +183,5 @@ def update_memory(
 
     _update_stamp(snapshot, memory, text, step, events)
     _invalidate_form(snapshot, memory, events)
+    track_progress(snapshot, memory, ctx or {})
     return memory
