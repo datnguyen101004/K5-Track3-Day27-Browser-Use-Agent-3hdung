@@ -32,6 +32,8 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
         label = str(item.get("name") or "").casefold()
         if label.startswith("cất lại"):
             seen.update(key for key in ("tờ dặn", "hồ sơ", "quy chế") if key in label)
+            if re.search(r"\b(?:lời dặn|ghi chú của thủ thư)\b", label):
+                seen.add("tờ dặn")
             # Chỉ lấy phần thân tài liệu đang mở. Tên các tài liệu khác cũng
             # xuất hiện trong danh sách nút ở đầu trang.
             for key in ("hồ sơ", "quy chế"):
@@ -65,6 +67,9 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
         stalled = 0
     feedback = _digest(snapshot.get("alerts"), [r.get("name") for r in refs if r.get("aria_invalid")])
     memory["_task_progress"] = {
+        "phase": prev.get("phase"),
+        "login_labels": None if (ctx.get("page_events") or {}).get("form_rebuilt") else prev.get("login_labels"),
+        "last_decision": prev.get("last_decision"),
         "failed": failed, "feedback": feedback, "feedback_changed": feedback != prev.get("feedback"),
         "rooms": list(rooms), "room_changed": changed, "count": len(log), "view": view,
         "start": prev.get("start", len(log)),
@@ -72,6 +77,59 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
         "recent": recent, "failures": failures[-3:], "stalled": stalled,
         "last_action": action or prev.get("last_action"),
     }
+
+
+def room_phase(snapshot: Snapshot, refs: list[dict[str, Any]], room: str | None,
+               ctx: Mapping[str, Any], slot: str | None, vision: bool) -> str:
+    """Tính lại trạng thái từ bằng chứng hiện có, kể cả khi biểu mẫu bị dựng lại."""
+    memory = ctx.get("memory") or {}
+    progress = memory.get("_task_progress") or {}
+    seen = progress.get("seen", [])
+    filled = ctx.get("form_values") or {}
+    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+        return "handoff"
+    if snapshot.get("busy") or "[busy]" in (snapshot.get("ax_tree") or "") or not refs:
+        return "settle"
+    if any(r.get("in_dialog") for r in refs):
+        return "dialog"
+    if progress.get("failed") or progress.get("stalled"):
+        # Ref cũ bị thay khi giao diện dựng lại. Cho phép tìm lại đúng một lần.
+        stale = ctx.get("last_error_code") in ("STALE_REF", "NOT_FOUND")
+        if not stale or progress.get("stalled", 0) > 1:
+            return "recover"
+    if room == "tien_sanh":
+        if not any(r.get("input_type") == "password" for r in refs):
+            return "station"
+        if not filled.get("member_id") or not filled.get("booking"):
+            return "identify"
+        return "authenticate"
+    if room == "muc_luc":
+        if "tờ dặn" not in seen and not slot:
+            return "note"
+        facts = memory.get("verified_facts") or {}
+        drawer = facts.get("drawer_digit") if isinstance(facts, Mapping) else None
+        if not isinstance(drawer, Mapping) or drawer.get("status") != "verified_active":
+            return "drawer"
+        if not slot:
+            return "vision" if vision else "light"
+        return "lock" if stamp_suffix(memory, slot) else "stamp"
+    if room == "khi_ap":
+        for document in ("hồ sơ", "quy chế"):
+            if document not in seen:
+                return document
+        if not any(r.get("role") == "combobox" for r in refs):
+            return "panel"
+        if not filled.get("package"):
+            return "package"
+        return "confirm" if filled.get("cabinet") else "cabinet"
+    if room == "thu_ngan":
+        decision = ctx.get("last_submit_decision")
+        if decision == "FIX_FORM_AND_RESUBMIT":
+            return "refill"
+        if decision or ctx.get("submit_count"):
+            return "reconcile"
+        return "deposit"
+    return "recover"
 
 
 def lock_latch(buttons: list[dict[str, Any]]) -> dict[str, Any] | None:

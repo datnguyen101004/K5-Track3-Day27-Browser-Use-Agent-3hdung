@@ -9,7 +9,6 @@ from typing import Any, Mapping
 from harness.runtime.models_catalog import cheapest_chat_model, compute_standardized_cost
 
 DEFAULT_BALANCE_USD = 0.01  # Dự phòng khi công cụ không cung cấp số dư.
-LOW_BALANCE_USD = DEFAULT_BALANCE_USD * 0.25
 DECISION_USD = compute_standardized_cost("gemini-decision-1", {"calls": 1})
 
 

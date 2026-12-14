@@ -1,4 +1,4 @@
-"""Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`).
+"""Mô-đun [4] — Định tuyến theo phòng, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`).
 
 Thiết kế:
   1. Nhận diện bối cảnh (`context_id`) bằng CHẤM ĐIỂM tín hiệu trên snapshot — ưu tiên tín hiệu cấu trúc
@@ -7,25 +7,16 @@ Thiết kế:
      tên đồ vật / văn bản. Không dùng `screen_index` / `step_index` nên chịu được việc đảo thứ tự phòng.
   2. Bật `use_visual_decision` khi trang có kệ nhiều ảnh (>= 3 `role="img"` hiển thị) — kênh chữ không mô
      tả bìa sách, phải nhờ `gemini-decision-1` (tính theo lượt gọi, rất rẻ).
-  3. Ưu tiên model rẻ nhất, chỉ tăng reasoning khi có lỗi hoặc mất tiến triển.
+  3. Chỉ dùng model Chat rẻ nhất ở mức low để dự phòng cho FSM.
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from harness.agent.budget import LOW_BALANCE_USD, remaining_usd
-from harness.runtime.models_catalog import cheapest_chat_model, list_models
+from harness.agent.routine_actions import login_station
+from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
-
-# Bậc model chat theo chi phí tăng dần (khớp `harness/runtime/config/models_allowed.json`).
-_TIER_PREFERENCE = (
-    "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-)
 
 CTX_LOBBY = "tien_sanh"
 CTX_SHELF = "muc_luc"
@@ -59,24 +50,6 @@ def _visible(ref: dict[str, Any]) -> bool:
         return True
 
 
-def _available_chat_models() -> list[str]:
-    """Danh sách model chat hợp lệ theo bậc chi phí; luôn có ít nhất model rẻ nhất."""
-    allowed: set[str] = set()
-    try:
-        for m in list_models():
-            mid = m.get("model_id") if isinstance(m, dict) else getattr(m, "model_id", None)
-            role = m.get("role_group") if isinstance(m, dict) else getattr(m, "role_group", "chat")
-            if mid and role == "chat":
-                allowed.add(str(mid))
-    except Exception:  # noqa: BLE001 — catalog lỗi thì dùng model rẻ nhất
-        allowed = set()
-    tiers = [m for m in _TIER_PREFERENCE if not allowed or m in allowed]
-    cheapest = cheapest_chat_model()
-    if cheapest not in tiers:
-        tiers.insert(0, cheapest)
-    return tiers
-
-
 def count_shelf_images(snapshot: Snapshot) -> int:
     return sum(1 for r in (snapshot.get("refs") or []) if r.get("role") == "img" and _visible(r))
 
@@ -91,6 +64,8 @@ def detect_context(snapshot: Snapshot) -> str | None:
         score[CTX_CASHIER] += 20
     if any(r.get("input_type") == "password" for r in refs):
         score[CTX_LOBBY] += 12
+    elif login_station(refs):
+        score[CTX_LOBBY] += 3
     imgs = sum(1 for r in refs if r.get("role") == "img")
     if imgs >= 3:
         score[CTX_SHELF] += 12
@@ -135,50 +110,16 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
     """
-    refs = [r for r in snapshot.get("refs") or [] if _visible(r)]
-    has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
-    failures = int(ctx.get("consecutive_failures") or 0)
-    progress = (ctx.get("memory") or {}).get("_task_progress") or {}
-    stalled = int(progress.get("stalled") or 0)
-    invalid = any(r.get("aria_invalid") for r in refs)
-    error_alert = any(re.search(r"\b(sai|lỗi|không hợp lệ|thất bại|thiếu|bị từ chối)\b", str(a), re.I)
-                      for a in snapshot.get("alerts") or [])
-    fresh_error = (invalid or error_alert) and progress.get("feedback_changed", True)
-    budget_left = remaining_usd(ctx)
-
     context_id = detect_context(snapshot)
     visual = count_shelf_images(snapshot) >= 3
-
-    tiers = _available_chat_models()
-    tier = 0
-    effort = "low"
-    reasons: list[str] = [f"context={context_id or 'full'}"]
-
-    if visual:
-        # Việc nhìn bìa sách do gemini-decision-1 lo; model chat chỉ cần gọi công cụ rồi bấm đúng vị trí.
-        reasons.append(f"kệ {count_shelf_images(snapshot)} ảnh → bật gemini-decision-1")
-    if fresh_error or progress.get("failed") or failures or stalled >= 2:
-        effort = "medium"
-        reasons.append(f"có lỗi hoặc không tiến triển ({stalled} bước) → medium")
-    if max(failures, stalled) >= 3 and budget_left >= 0.006 and not has_otp_input:
-        tier = min(1, len(tiers) - 1)
-        reasons.append("bế tắc kéo dài → thử nâng một bậc model")
-    if has_otp_input:
-        effort = "low"
-        reasons.append("ô one-time-code → bàn giao")
-
-    if budget_left < LOW_BALANCE_USD:
-        effort = "low"
-        reasons.append("ưu tiên tiết kiệm ngân sách còn lại")
-
     return {
-        "model": tiers[tier],
-        "reasoning_effort": effort,
-        "max_output_tokens": 2048 if effort == "medium" else 1536,
+        "model": cheapest_chat_model(),
+        "reasoning_effort": "low",
+        "max_output_tokens": 1024,
         "temperature": 0.1,
-        "send_image": bool(visual),
-        "use_visual_decision": bool(visual),
+        "send_image": False,
+        "use_visual_decision": visual,
         "context_id": context_id,
         "subgoal": _SUBGOAL.get(context_id or "", "quan sát và xác định khu vực hiện tại"),
-        "reason": "; ".join(reasons),
+        "reason": f"{context_id or 'full'} · Python và Decision trước, Chat low dự phòng",
     }
