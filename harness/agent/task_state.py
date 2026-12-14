@@ -1,4 +1,4 @@
-"""Tiến trình theo phòng. Chỉ lưu dấu hiệu quan sát, không sao chép giá trị biểu mẫu."""
+"""Tiến trình và tài liệu đã mở theo phòng, không sao chép giá trị biểu mẫu."""
 from __future__ import annotations
 
 import hashlib
@@ -27,10 +27,17 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
     view = _digest(snapshot.get("text"), snapshot.get("ax_tree"), controls,
                    snapshot.get("alerts"), snapshot.get("statuses"))
     seen = set(prev.get("seen", []))
+    documents = dict(prev.get("documents", {}))
     for item in refs:
         label = str(item.get("name") or "").casefold()
         if label.startswith("cất lại"):
             seen.update(key for key in ("tờ dặn", "hồ sơ", "quy chế") if key in label)
+            # Chỉ lấy phần thân tài liệu đang mở. Tên các tài liệu khác cũng
+            # xuất hiện trong danh sách nút ở đầu trang.
+            for key in ("hồ sơ", "quy chế"):
+                if key in label:
+                    parts = re.split(r"(?im)^[^\w\n]*cất lại[ \t]*$", snapshot.get("text") or "")
+                    documents[key] = parts[1].strip() if len(parts) == 2 else ""
 
     # wait và visual_triage_shelf không đi qua record_action của runtime.
     pending = memory.pop("_pending_tool", None)
@@ -61,7 +68,8 @@ def track_progress(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str,
         "failed": failed, "feedback": feedback, "feedback_changed": feedback != prev.get("feedback"),
         "rooms": list(rooms), "room_changed": changed, "count": len(log), "view": view,
         "start": prev.get("start", len(log)),
-        "seen": sorted(seen), "recent": recent, "failures": failures[-3:], "stalled": stalled,
+        "seen": sorted(seen), "documents": documents,
+        "recent": recent, "failures": failures[-3:], "stalled": stalled,
         "last_action": action or prev.get("last_action"),
     }
 

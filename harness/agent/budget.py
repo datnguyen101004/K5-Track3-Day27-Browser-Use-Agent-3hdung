@@ -10,6 +10,7 @@ from harness.runtime.models_catalog import cheapest_chat_model, compute_standard
 
 DEFAULT_BALANCE_USD = 0.01  # Dự phòng khi công cụ không cung cấp số dư.
 LOW_BALANCE_USD = DEFAULT_BALANCE_USD * 0.25
+DECISION_USD = compute_standardized_cost("gemini-decision-1", {"calls": 1})
 
 
 def remaining_usd(ctx: Mapping[str, Any]) -> float:
@@ -24,7 +25,7 @@ def plan_call(model: str, system: str, prompt: str, max_tokens: int, left: float
     """Ước lượng dư đầu vào bằng số byte UTF-8, cộng khung chat và phần dự phòng công cụ."""
     usage = {"input_tokens": len(system.encode()) + len(prompt.encode()) + 512,
              "output_tokens": max_tokens}
-    reserve = compute_standardized_cost("gemini-decision-1", {"calls": 2})
+    reserve = 2 * DECISION_USD
     cheapest = cheapest_chat_model()
     for candidate in dict.fromkeys((model or cheapest, cheapest)):
         bound = compute_standardized_cost(candidate, usage)
