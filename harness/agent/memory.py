@@ -5,15 +5,19 @@ import re
 from typing import Any, Mapping
 from unicodedata import normalize
 
-from harness.agent.task_state import track_progress
+from harness.agent.task_state import lock_latch, track_progress
 from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text
 from harness.runtime.types import Snapshot
 
 _STAMP = r"(?<![\w-])LC-\d+(?![\w-])"
-_CARRIED_STAMP = re.compile(rf"^\s*(?:🔖\s*)?(?:Thẻ kho xác nhận\s*[—–:-]\s*)?Ấn bản đang cầm\s*:\s*({_STAMP})", re.I | re.M)
-_BOOK_STAMP = re.compile(rf"^\s*(?:Gáy sách in mã tem|Tem lưu chiểu in trên gáy)[^\n]*?(?:\s*\n\s*)?({_STAMP})", re.I | re.M)
+_CARRIED_STAMP = re.compile(rf"(?:ấn bản đang cầm|thẻ kho xác nhận)\s*[:—–-]?\s*({_STAMP})", re.I)
+_BOOK_LABEL = re.compile(r"\b(?:tem|lưu chiểu|gáy sách|gáy ấn bản)\b", re.I)
+_SLOT = re.compile(r"\bvị trí\s*[:#-]?\s*(\d+)\b", re.I)
 _LOCK = r"kh(?:óa|oá|oa)"
-_OPEN_LOCK = re.compile(rf"^(?:trạng thái\s+)?(?:hộp|ổ)\s+{_LOCK}(?:\s+đồng)?\s*[:—–-]?\s*đã\s+mở\b")
+_OPEN_LOCK = re.compile(
+    rf"^(?:(?:trạng thái\s+)?(?:hộp|ổ|chốt)\s+{_LOCK}(?:\s+đồng)?\s*[:—–-]?\s*đã\s+mở\b"
+    rf"|(?:đã )?mở (?:chốt |hộp |ổ )?{_LOCK}(?: đồng)? thành công\b)"
+)
 _WALLET = re.compile(r"\b(?:khay ví|thẻ ví thành viên)\b", re.I)
 _RECEIVER = re.compile(r"^\s*Tài khoản nhận cọc[^\n:]*?(?:\s*:\s*|\s*\n\s*)(TK-[\w-]+)(?![\w-])", re.I | re.M)
 _AMOUNT = re.compile(r"^\s*Mức cọc quy định\s*:?\s*(\d+(?:[., \u00a0]\d{3})*)\s*(?:VNĐ|VND|đ|₫)(?!\w)", re.I | re.M)
@@ -58,6 +62,7 @@ def _record(
     *,
     verified: bool = True,
     channel: str = "dom_text",
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     entry = {
         "key": key,
@@ -65,9 +70,40 @@ def _record(
         "status": "verified_active" if verified else "unverified",
         "evidence": {"channel": channel, "exact_text": exact_text.strip(), "step": step},
     }
+    if context:
+        entry["evidence"].update(context)
     if verified:
         entry["durability"] = "durable"
     _store(container, key, entry)
+
+
+def _book_evidence(snapshot: Snapshot, text: str, memory: Mapping[str, Any]) -> tuple[str, str, str] | None:
+    """Gắn mã duy nhất trên cận cảnh với vị trí đang xem, không lấy từ danh sách lựa chọn."""
+    refs = snapshot.get("refs") or []
+    if any(r.get("role") == "combobox" for r in refs):
+        return None
+    closeups = [r for r in refs if "cận cảnh" in normalize_dom_text(r.get("name") or "")]
+    stamps = list(re.finditer(_STAMP, text, re.I))
+    if len({m[0].upper() for m in stamps}) != 1:
+        return None
+    match = stamps[0]
+    lines = text[:match.start()].rstrip().splitlines()
+    label = "\n".join(lines[-2:])
+    if not closeups and not (_BOOK_LABEL.search(label) and re.search(r"gáy|ấn bản|vị trí", label, re.I)):
+        return None
+    # Nhiều giao diện đặt vị trí trên ảnh hoặc nút chọn thay vì cạnh mã tem.
+    slots = set(_SLOT.findall(label))
+    for ref in closeups:
+        slots.update(_SLOT.findall(str(ref.get("name") or "")))
+    log = memory.get("tried_actions_log") or []
+    if log and log[-1].get("ok") and log[-1].get("action_type") == "click_ref":
+        slots.update(_SLOT.findall(str(log[-1].get("name") or "")))
+    if len(slots) > 1:
+        return None
+    start = text.rfind(label, 0, match.start()) if label else match.start()
+    if start < 0:
+        start = match.start()
+    return match[0].upper(), text[start:match.end()].strip(), next(iter(slots), "")
 
 
 def _confirmed_transition(
@@ -80,15 +116,22 @@ def _confirmed_transition(
         return False
     last = log[-1]
     role, _, label = str(last.get("fingerprint") or "").partition("|")
-    name = normalize_dom_text(label.split("|", 1)[0])
+    name = normalize_dom_text(last.get("name") or label.split("|", 1)[0])
     evidence = candidate.get("evidence") or {}
+    observed = memory.get("_lock_latch")
+    if observed:
+        matched = (observed["count"] + 1 == len(log) and name == observed["name"]
+                   and last.get("region", "") == observed["region"])
+    else:
+        matched = bool(re.search(rf"\b(?:mở|nhả|bật|gạt) (?:chốt|{_LOCK})\b", name))
     return (
-        role == "button"
+        role in ("button", "")
         and last.get("action_type") == "click_ref"
         and last.get("gate_verdict") == "ALLOW"
         and last.get("ok") is True
-        and last.get("step", -1) >= evidence.get("step", 0)
-        and bool(re.match(rf"^mở (?:chốt|{_LOCK})\b", name))
+        and evidence.get("completed_count") == len(progress["rooms_completed"]) - 1
+        and len(log) > evidence.get("action_count", len(log))
+        and matched
     )
 
 
@@ -101,29 +144,41 @@ def _update_stamp(
         (entry for entry in entries if isinstance(entry, Mapping) and entry.get("key") == "selected_stamp"),
         {},
     )
-    announced = next(
-        (line for line in [*snapshot.get("statuses", []), *text.splitlines()]
-         if _OPEN_LOCK.match(normalize_dom_text(line))),
-        "",
-    )
-    carried = _CARRIED_STAMP.search(text)
-    seen = _BOOK_STAMP.search(text)
-    confirmed = re.search(_STAMP, announced, re.I)
-    if announced and carried and (not confirmed or carried[1].casefold() == confirmed[0].casefold()):
-        _record(memory["verified_facts"], "selected_stamp", carried[1].upper(), carried[0], step)
-    elif confirmed:
-        channel = "dom_text" if normalize_dom_text(announced) in normalize_dom_text(text) else "aria_status"
-        _record(memory["verified_facts"], "selected_stamp", confirmed[0].upper(), announced, step, channel=channel)
-    elif candidate.get("value") and _confirmed_transition(memory, events, candidate):
-        _record(
-            memory["verified_facts"], "selected_stamp", candidate["value"],
-            candidate["evidence"]["exact_text"], step, channel="confirmed_room_transition",
-        )
-    else:
-        if seen:
-            _record(hypotheses, "selected_stamp", seen[1].upper(), seen[0], step, verified=False)
+    lines = [*snapshot.get("statuses", []), *text.splitlines()]
+    opened = [line for line in lines if _OPEN_LOCK.match(normalize_dom_text(line))]
+    transition = bool(candidate) and _confirmed_transition(memory, events, candidate)
+    if opened or transition:
+        confirmed = {m[0].upper(): line for line in opened for m in re.finditer(_STAMP, line, re.I)}
+        for line in lines:
+            for carried in _CARRIED_STAMP.finditer(line):
+                confirmed[carried[1].upper()] = line
+        if len(confirmed) > 1:
+            _discard(hypotheses, "selected_stamp")
+            return
+        if confirmed:
+            value, source = next(iter(confirmed.items()))
+            channel = "dom_text" if source in text else "aria_status"
+            _record(memory["verified_facts"], "selected_stamp", value, source, step, channel=channel)
+        elif candidate.get("value") and "action_count" in (candidate.get("evidence") or {}):
+            evidence = candidate["evidence"]
+            _record(
+                memory["verified_facts"], "selected_stamp", candidate["value"], evidence["exact_text"],
+                evidence["step"], channel="confirmed_room_transition" if transition else "confirmed_unlock",
+            )
+        _discard(hypotheses, "selected_stamp")
         return
-    _discard(hypotheses, "selected_stamp")
+    if events["room_changed"] or any(
+        "cận cảnh" in normalize_dom_text(r.get("name") or "") for r in snapshot.get("refs") or []
+    ):
+        _discard(hypotheses, "selected_stamp")
+    seen = _book_evidence(snapshot, text, memory)
+    if seen:
+        value, source, slot = seen
+        _record(
+            hypotheses, "selected_stamp", value, source, step, verified=False,
+            context={"slot": slot, "action_count": len(memory.get("tried_actions_log") or []),
+                     "completed_count": len(memory["progress_log"].get("rooms_completed") or [])},
+        )
 
 
 def _invalidate_form(
@@ -182,6 +237,15 @@ def update_memory(
         _record(memory["verified_facts"], "drawer_digit", digit[1], digit[0], step)
 
     _update_stamp(snapshot, memory, text, step, events)
+    # Lưu nhãn và vùng, không dùng ref của trang cũ sau khi chuyển phòng.
+    latch = lock_latch([r for r in snapshot.get("refs") or [] if r.get("role") == "button"])
+    if latch:
+        memory["_lock_latch"] = {
+            "name": normalize_dom_text(latch["name"]), "region": latch.get("region", ""),
+            "count": len(memory.get("tried_actions_log") or []),
+        }
+    else:
+        memory.pop("_lock_latch", None)
     _invalidate_form(snapshot, memory, events)
     track_progress(snapshot, memory, ctx or {})
     return memory

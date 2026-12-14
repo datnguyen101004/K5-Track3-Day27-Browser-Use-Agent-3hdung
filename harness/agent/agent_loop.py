@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping
 
 from harness.agent.budget import LOW_BALANCE_USD, plan_call, remaining_usd
 from harness.agent.routine_actions import routine_action
-from harness.agent.task_state import stamp_suffix
+from harness.agent.task_state import lock_latch, stamp_suffix
 from harness.runtime.types import Snapshot, StepContext
 
 MAX_CALLS = 3
@@ -125,7 +125,7 @@ def _lock_step(snapshot: Snapshot, memory: Mapping[str, Any], slot: str | None) 
             return click(rf"^.*\bvị trí {re.escape(slot)}$", "Đọc tem của ấn bản do thị giác chọn.")
         return None
     code = digit + suffix
-    latch = click(r"^mở chốt\b", "Các bánh đã khớp số ngăn và tem của ấn bản được chọn.")
+    latch = lock_latch(buttons)
     readings = re.findall(
         r'(?im)^[ \t]*- status "Bánh số (\d+)": "?([0-9])"?[ \t]*$', snapshot.get("ax_tree") or "",
     )
@@ -138,8 +138,8 @@ def _lock_step(snapshot: Snapshot, memory: Mapping[str, Any], slot: str | None) 
         delta = (int(target) - wheels[index]) % 10
         if delta:
             direction = "tăng" if delta <= 5 else "giảm"
-            return click(rf"^bánh số {index}: {direction}$", f"Xoay bánh số {index} theo chiều ngắn hơn.", latch["region"])
-    return latch
+            return click(rf"^bánh số {index}: {direction}$", f"Xoay bánh số {index} theo chiều ngắn hơn.", latch.get("region", ""))
+    return click(re.escape(_norm(latch["name"])) + "$", "Đã đối chiếu các bánh với số ngăn và tem.", latch.get("region", ""))
 
 
 def _option_label(value: str, options: list[str]) -> str | None:
@@ -291,8 +291,9 @@ def run_agent_step(
         plan = plan_call(model, sys_p, prompt, int(route.get("max_output_tokens") or 4000), left)
         if plan is None:
             return {"type": "done", "reason": "Ngân sách còn lại không đủ cho một yêu cầu an toàn."}
-        model, bound = plan
-        parsed, cost = _call(llm_tools, sys_p, prompt, route, model, effort, bound)
+        model, max_tokens, bound = plan
+        call_route = {**route, "max_output_tokens": max_tokens}
+        parsed, cost = _call(llm_tools, sys_p, prompt, call_route, model, effort, bound)
         left -= cost
         calls += 1
         if parsed is None:
