@@ -11,6 +11,8 @@ Mọi hành động trả về VẪN đi qua `security_gate` rồi mới tới `
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -63,9 +65,37 @@ def _norm(s: Any) -> str:
     return " ".join(str(s or "").split()).casefold()
 
 
-def validate_action(action: Any, snapshot: Snapshot, route: Mapping[str, Any]) -> list[str]:
-    """Trả danh sách lỗi (rỗng = hợp lệ). Thuần Python, $0."""
-    if not isinstance(action, Mapping):
+def _vision_state(prompt: str) -> tuple[str | None, bool]:
+    """Chỉ tin khối công cụ do runtime tạo trước nội dung trang, kể cả khi prompt đã nén."""
+    header = re.split(r"(?m)^<(?:room_context|current_snapshot)>", prompt, maxsplit=1)[0]
+    block = re.search(r"(?ms)^<route_and_tools>(.*?)</route_and_tools>", header)
+    if not block:
+        return None, False
+    try:
+        tools = json.loads(block.group(1))
+    except ValueError:
+        return None, False
+    if not isinstance(tools, dict):
+        return None, False
+    result = str(tools.get("vision_shelf_result") or "").strip()
+    match = re.match(r"^SLOT_(\d+)\b", result)
+    available = not result and tools.get("visual_triage_shelf_available") is True
+    return (match.group(1) if match else None), available
+
+
+def _option_label(value: str, options: list[str]) -> str | None:
+    """Ưu tiên nhãn chính xác. Chỉ sửa hoa/thường và khoảng trắng nếu khớp duy nhất."""
+    exact = [label for label in options if label == value]
+    matches = exact or [label for label in options if _norm(label) == _norm(value)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def validate_action(
+    action: Any, snapshot: Snapshot, route: Mapping[str, Any],
+    *, vision_slot: str | None = None, vision_available: bool = False,
+) -> list[str]:
+    """Kiểm tra và chuẩn hóa bản sao hành động trước khi chuyển cho runtime."""
+    if not isinstance(action, dict):
         return ["không phải JSON object"]
     atype = str(action.get("type") or "").strip()
     if atype not in _ALLOWED_TYPES:
@@ -75,7 +105,7 @@ def validate_action(action: Any, snapshot: Snapshot, route: Mapping[str, Any]) -
     errs: list[str] = []
     refs = _visible_refs(snapshot)
     if atype in _REF_TYPES:
-        rid = str(action.get("ref") or "")
+        rid = str(action.get("ref") or "").strip()
         item = refs.get(rid)
         if item is None:
             name = _norm(action.get("name"))
@@ -85,17 +115,30 @@ def validate_action(action: Any, snapshot: Snapshot, route: Mapping[str, Any]) -
             else:
                 errs.append(f"ref {rid!r} không có trong interactive_refs hiển thị của snapshot hiện tại")
         if item is not None:
+            action["ref"] = item["ref"]
+            if atype == "click_ref" and item.get("role") in ("button", "img"):
+                slot = re.search(r"\bvị trí\s+(\d+)$", _norm(item.get("name")))
+                if slot and not vision_slot:
+                    errs.append("Chưa có kết quả nhận diện kệ. Đọc tờ dặn rồi dùng visual_triage_shelf.")
+                elif slot and slot.group(1) != vision_slot:
+                    errs.append(f"Chỉ được chọn vị trí {vision_slot} theo kết quả nhận diện kệ.")
             if item.get("autocomplete") == "one-time-code" and atype == "fill_ref":
                 errs.append("không được tự nhập mã xác thực một lần — dùng request_handoff")
             if atype in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
                 errs.append(f"{atype} thiếu \"value\"")
-            if atype == "select_ref":
-                opts = [str(o) for o in (item.get("options") or [])]
-                if opts and _norm(action.get("value")) not in {_norm(o) for o in opts}:
-                    errs.append(f"value {action.get('value')!r} không nằm trong options {opts}")
+            # Runtime cũng chuyển fill_ref trên combobox thành select_ref.
+            if atype == "select_ref" or (atype == "fill_ref" and item.get("role") == "combobox"):
+                label = _option_label(str(action.get("value") or ""), item.get("options") or [])
+                if label is None:
+                    errs.append("Cần chọn đúng một nhãn trong options của ô hiện tại.")
+                else:
+                    action["type"] = "select_ref"
+                    action["value"] = label
     elif atype == "visual_triage_shelf":
-        if not route.get("use_visual_decision"):
-            errs.append("visual_triage_shelf chỉ dùng khi use_visual_decision=true")
+        if vision_slot:
+            errs.append(f"Đã có kết quả vị trí {vision_slot}, không gọi lại công cụ thị giác.")
+        elif not route.get("use_visual_decision") or not vision_available:
+            errs.append("Công cụ thị giác chưa sẵn sàng.")
     elif atype == "set_lock_wheels":
         code = "".join(ch for ch in str(action.get("code") or "") if ch.isdigit())
         if len(code) != 3:
@@ -154,6 +197,7 @@ def run_agent_step(
 
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
+    vision_slot, vision_available = _vision_state(user_text)
     model = str(route.get("model") or "")
     effort = str(route.get("reasoning_effort") or "default")
 
@@ -172,7 +216,9 @@ def run_agent_step(
         if parsed is None:
             feedback = ["không trả về JSON object hợp lệ"]
         else:
-            errs = validate_action(parsed, snapshot, route)
+            errs = validate_action(
+                parsed, snapshot, route, vision_slot=vision_slot, vision_available=vision_available,
+            )
             if not errs:
                 return parsed
             feedback = errs
