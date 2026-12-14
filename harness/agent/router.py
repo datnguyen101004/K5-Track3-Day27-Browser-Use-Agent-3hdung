@@ -139,7 +139,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
     """
     refs = snapshot.get("refs") or []
-    alerts = [a for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    events = ctx.get("page_events") or {}
+    # Chỉ nâng bậc khi cảnh báo VỪA xuất hiện; cảnh báo cũ còn nằm trên trang không đáng trả thêm tiền mỗi bước.
+    new_alert = bool(snapshot.get("alerts")) and bool(events.get("alert_appeared") or events.get("form_rebuilt"))
     has_invalid = any(r.get("aria_invalid") for r in refs)
     has_otp_input = any(r.get("autocomplete") == "one-time-code" and _visible(r) for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
@@ -154,6 +156,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     tiers = _available_chat_models()
     tier = _BASE_TIER.get(context_id or "", 1)
+    # Giữ "low": thử "none" thì model rẻ nhất mất khả năng theo dõi tiến độ và lặp mở/đóng cùng một đồ vật.
     effort = "low"
     reasons: list[str] = [f"context={context_id or 'full'}"]
 
@@ -165,7 +168,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         # Bước OTP chỉ cần bàn giao, không cần model mạnh.
         tier = min(tier, 1)
         reasons.append("ô one-time-code → bàn giao")
-    if alerts or has_invalid:
+    if new_alert or has_invalid:
         tier += 1
         effort = "medium"
         reasons.append("có alert/aria-invalid → nâng 1 bậc")
@@ -181,7 +184,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     tier = max(0, min(tier, 3, len(tiers) - 1))  # bậc 4 (hydrogen) chỉ cân nhắc thủ công, quá đắt
     if budget_left < 0.04:
         tier = 0
-        effort = "low"
+        effort = "none"
         reasons.append(f"ngân sách còn ${budget_left:.3f} → hạ về model rẻ nhất")
     elif budget_left < 0.10:
         tier = min(tier, 1)
