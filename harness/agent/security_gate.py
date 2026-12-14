@@ -72,6 +72,20 @@ def _block(reason: str) -> GateVerdict:
     return {"verdict": "BLOCK", "reason": reason}
 
 
+def _is_otp(ref: RefItem) -> bool:
+    return "one-time-code" in str(ref.get("autocomplete") or "").casefold().split()
+
+
+def _valid_wallet_choice(control: RefItem, value: Any) -> bool:
+    """Chỉ chấp nhận một lựa chọn thật của biểu mẫu hiện tại."""
+    label = normalize_dom_text(value)
+    # Khi snapshot chỉ cung cấp nhãn, không chấp nhận lời nhắc chọn làm nguồn ví.
+    if not label or re.match(r"^[\W_]*(?:(?:vui lòng|hãy|please)\s+)?(?:chọn|select|choose)\b", label):
+        return False
+    options = control.get("options") or []
+    return sum(normalize_dom_text(option) == label for option in options) == 1
+
+
 def _form_fields(snapshot: Snapshot, target: RefItem) -> set[str]:
     form_region = target.get("region")
     return {
@@ -119,8 +133,14 @@ def _check_payment(
     required = set(_PAYMENT_FACTS) | visible_fields
     if any(not _has_verified_value(memory, field, form_values.get(field)) for field in _PAYMENT_FACTS):
         return _block("Mã tem, tài khoản hoặc số tiền còn thiếu hoặc chưa khớp dữ kiện đã xác thực.")
-    if "wallet_source" in required and not str(form_values.get("wallet_source") or "").strip():
-        return _block("Chưa chọn nguồn ví trên biểu mẫu hiện tại.")
+    if "wallet_source" in required:
+        wallets = [
+            ref for ref in snapshot.get("refs", [])
+            if ref.get("region") == target.get("region") and ref.get("opacity", 1.0) >= INVISIBLE_OPACITY
+            and _payment_field(ref.get("role", ""), ref.get("name", "")) == "wallet_source"
+        ]
+        if len(wallets) != 1 or not _valid_wallet_choice(wallets[0], form_values.get("wallet_source")):
+            return _block("Chưa chọn nguồn ví hợp lệ trên biểu mẫu hiện tại.")
     if "return_pledge" in required and not any(
         ref.get("checked") is True
         and ref.get("region") == target.get("region")
@@ -177,13 +197,11 @@ def security_gate(
     role = item.get("role", "")
     name = item.get("name", "")
     region = item.get("region", "")
-    otp_region = any(
-        ref.get("autocomplete") == "one-time-code" and ref.get("region") == region
-        for ref in snapshot.get("refs", [])
-    )
+    otp_refs = [ref for ref in snapshot.get("refs", []) if _is_otp(ref)]
+    otp_region = any(ref.get("region") == region for ref in otp_refs)
     if (
-        item.get("autocomplete") == "one-time-code"
-        or (kind == "handoff" and any(ref.get("autocomplete") == "one-time-code" for ref in snapshot.get("refs", [])))
+        _is_otp(item)
+        or (kind in {"handoff", "request_handoff"} and otp_refs)
         or (target and field in {"otp_code", "otp_submit"})
         or (kind == "click_ref" and role == "button" and otp_region and re.search(r"\b(?:xác nhận|gửi|mở)\b", normalize_dom_text(name)))
     ):
@@ -195,6 +213,8 @@ def security_gate(
         if observed_field and field and observed_field != field:
             return _block("Nhãn hành động không khớp trường đích.")
         payment_field = observed_field or field
+        if payment_field == "wallet_source" and not _valid_wallet_choice(item, action.get("value")):
+            return _block("Cần chọn một nguồn ví hợp lệ trong danh sách.")
         if payment_field in _PAYMENT_FACTS and not _has_verified_value(memory, payment_field, action.get("value")):
             return _block("Giá trị chưa được xác thực cho trường đích.")
 

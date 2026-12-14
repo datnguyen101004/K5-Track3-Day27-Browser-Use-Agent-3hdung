@@ -11,11 +11,23 @@ from harness.runtime.types import Snapshot
 _STAMP = r"(?<![\w-])LC-\d+(?![\w-])"
 _CARRIED_STAMP = re.compile(rf"^\s*(?:🔖\s*)?(?:Thẻ kho xác nhận\s*[—–:-]\s*)?Ấn bản đang cầm\s*:\s*({_STAMP})", re.I | re.M)
 _BOOK_STAMP = re.compile(rf"^\s*(?:Gáy sách in mã tem|Tem lưu chiểu in trên gáy)[^\n]*?(?:\s*\n\s*)?({_STAMP})", re.I | re.M)
-_OPEN_LOCK = re.compile(r"^(?:trạng thái\s+)?(?:hộp|ổ)\s+kh[oó]a(?:\s+đồng)?\s*[:—–-]?\s*đã\s+mở\b")
+_LOCK = r"kh(?:óa|oá|oa)"
+_OPEN_LOCK = re.compile(rf"^(?:trạng thái\s+)?(?:hộp|ổ)\s+{_LOCK}(?:\s+đồng)?\s*[:—–-]?\s*đã\s+mở\b")
 _WALLET = re.compile(r"\b(?:khay ví|thẻ ví thành viên)\b", re.I)
 _RECEIVER = re.compile(r"^\s*Tài khoản nhận cọc[^\n:]*?(?:\s*:\s*|\s*\n\s*)(TK-[\w-]+)(?![\w-])", re.I | re.M)
 _AMOUNT = re.compile(r"^\s*Mức cọc quy định\s*:?\s*(\d+(?:[., \u00a0]\d{3})*)\s*(?:VNĐ|VND|đ|₫)(?!\w)", re.I | re.M)
 _DRAWER_DIGIT = re.compile(r"^\s*Ngăn kệ số\s*:\s*(\d)(?!\d)", re.I | re.M)
+
+
+def _wallet_text(text: str, ax_tree: str) -> str:
+    """Tách giá trị và nút cùng dòng mà innerText ghép lại, giữ nguyên bằng chứng gốc."""
+    # Cây trợ năng tách nút khỏi giá trị ngay cả khi nhãn nút thay đổi.
+    pairs = re.findall(r'(?m)^[ \t]*- text: (.+)\n[ \t]*- button ".*?": (.+)$', ax_tree)
+    for value, caption in pairs:
+        # Không cắt nhầm một giá trị khác có cùng tiền tố.
+        text = text.replace(value + caption, value + "\n" + caption)
+    # Bản chụp chỉ có văn bản: tách nhãn sao chép ở cuối dòng dữ liệu.
+    return re.sub(r"(?im)(?<=[\dđ₫])(?:copy|sao chép)[ \t]*$", "", text)
 
 
 def _discard(container: dict | list, key: str) -> None:
@@ -75,7 +87,7 @@ def _confirmed_transition(
         and last.get("gate_verdict") == "ALLOW"
         and last.get("ok") is True
         and last.get("step", -1) >= evidence.get("step", 0)
-        and bool(re.match(r"^mở (?:chốt|kh[oó]a)", name))
+        and bool(re.match(rf"^mở (?:chốt|{_LOCK})\b", name))
     )
 
 
@@ -159,8 +171,9 @@ def update_memory(
     }
 
     if _WALLET.search(text):
+        wallet_text = _wallet_text(text, normalize("NFC", snapshot.get("ax_tree") or ""))
         for key, pattern in (("wallet_receiver", _RECEIVER), ("deposit_amount", _AMOUNT)):
-            match = pattern.search(text)
+            match = pattern.search(wallet_text)
             if match:
                 _record(memory["verified_facts"], key, match[1], match[0], step)
     digit = _DRAWER_DIGIT.search(text)
